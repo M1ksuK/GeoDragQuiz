@@ -1,0 +1,532 @@
+using System;
+using System.Collections.Generic;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+
+public class GeoDragQuizManager_BoxCollider : MonoBehaviour
+{
+    [Serializable]
+    public class PlaceTarget
+    {
+        public string displayName;
+
+        [Header("Target area (valitse jompikumpi)")]
+        public Collider2D target2D;   // BoxCollider2D
+        public Collider target3D;     // BoxCollider
+    }
+
+    [Header("Debug")]
+    [SerializeField] private bool debugLogs = true;
+
+    [Header("Places (järjestyksessä)")]
+    [SerializeField] private List<PlaceTarget> places = new List<PlaceTarget>();
+
+    [Header("Marker (punainen merkki, world-objekti)")]
+    [SerializeField] private Transform marker;
+    [SerializeField] private WorldDragMarker markerDrag;
+
+    [Header("UI")]
+    [SerializeField] private TMP_Text promptText;
+    [SerializeField] private TMP_Text progressText; // optional
+
+    [SerializeField] private Button readyButton;
+    [SerializeField] private Button continueButton;
+
+    [SerializeField] private GameObject correctUI;
+    [SerializeField] private GameObject incorrectUI;
+
+    private int index = 0;
+    private Vector3 markerStartPos;
+
+    private void Awake()
+    {
+        if (marker == null)
+        {
+            Debug.LogError("GeoDragQuiz: Marker puuttuu!");
+            enabled = false;
+            return;
+        }
+
+        if (markerDrag == null)
+            markerDrag = marker.GetComponent<WorldDragMarker>();
+
+        markerStartPos = marker.position;
+
+        // Auto-hook napit (ei tarvitse valita OnClick-funktioita inspectorissa)
+        if (readyButton != null)
+        {
+            readyButton.onClick.RemoveAllListeners();
+            readyButton.onClick.AddListener(OnReadyPressed);
+        }
+
+        if (continueButton != null)
+        {
+            continueButton.onClick.RemoveAllListeners();
+            continueButton.onClick.AddListener(OnContinuePressed);
+        }
+
+        SetResultUI(false, false);
+        SetContinueVisible(false);
+
+        if (debugLogs)
+        {
+            Debug.Log($"[GeoDragQuiz] Awake OK. Places: {places.Count}, " +
+                      $"readyButton={(readyButton ? "OK" : "NULL")}, continueButton={(continueButton ? "OK" : "NULL")}, " +
+                      $"correctUI={(correctUI ? "OK" : "NULL")}, incorrectUI={(incorrectUI ? "OK" : "NULL")}");
+        }
+    }
+
+    private void Start()
+    {
+        if (places == null || places.Count == 0)
+        {
+            if (promptText != null) promptText.text = "Lisää paikat listaan!";
+            if (readyButton != null) readyButton.interactable = false;
+            if (debugLogs) Debug.LogWarning("[GeoDragQuiz] Places-lista on tyhjä.");
+            return;
+        }
+
+        index = 0;
+        ShowCurrent();
+    }
+
+    private void ShowCurrent()
+    {
+        SetResultUI(false, false);
+        SetContinueVisible(false);
+
+        if (readyButton != null)
+        {
+            readyButton.gameObject.SetActive(true);
+            readyButton.interactable = true;
+        }
+
+        if (markerDrag != null) markerDrag.SetEnabled(true);
+
+        var p = places[index];
+
+        if (promptText != null)
+            promptText.text = $"Raahaa merkki paikkaan: <b>{p.displayName}</b>";
+
+        if (progressText != null)
+            progressText.text = $"{index + 1}/{places.Count}";
+
+        if (debugLogs) Debug.Log($"[GeoDragQuiz] New target: {p.displayName} ({index+1}/{places.Count})");
+    }
+
+    private void ResetMarker()
+    {
+        marker.position = markerStartPos;
+
+        var rb2d = marker.GetComponent<Rigidbody2D>();
+        if (rb2d != null) { rb2d.linearVelocity = Vector2.zero; rb2d.angularVelocity = 0f; }
+
+        var rb = marker.GetComponent<Rigidbody>();
+        if (rb != null) { rb.linearVelocity = Vector3.zero; rb.angularVelocity = Vector3.zero; }
+    }
+
+    private void SetContinueVisible(bool visible)
+    {
+        if (continueButton != null)
+            continueButton.gameObject.SetActive(visible);
+    }
+
+    private void SetResultUI(bool correct, bool incorrect)
+    {
+        if (correctUI != null) correctUI.SetActive(correct);
+        if (incorrectUI != null) incorrectUI.SetActive(incorrect);
+
+        if (debugLogs)
+            Debug.Log($"[GeoDragQuiz] UI -> correct={correct}, incorrect={incorrect}");
+    }
+
+    public void OnReadyPressed()
+    {
+        if (places == null || places.Count == 0) return;
+
+        var current = places[index];
+        bool ok = IsMarkerInside(current);
+
+        if (debugLogs)
+        {
+            Debug.Log($"[GeoDragQuiz] READY pressed. Place={current.displayName}, ok={ok}, markerPos={marker.position}");
+        }
+
+        SetResultUI(ok, !ok);
+        SetContinueVisible(true);
+
+        if (readyButton != null) readyButton.gameObject.SetActive(false);
+        if (markerDrag != null) markerDrag.SetEnabled(false);
+    }
+
+    public void OnContinuePressed()
+    {
+        if (debugLogs) Debug.Log("[GeoDragQuiz] CONTINUE pressed.");
+
+        ResetMarker();
+
+        index++;
+        if (index >= places.Count) index = 0; // LOOP takaisin alkuun
+
+        ShowCurrent();
+    }
+
+    private bool IsMarkerInside(PlaceTarget p)
+    {
+        Vector3 mp = marker.position;
+
+        if (p.target2D != null)
+            return p.target2D.OverlapPoint((Vector2)mp);
+
+        if (p.target3D != null)
+        {
+            Vector3 closest = p.target3D.ClosestPoint(mp);
+            return (closest - mp).sqrMagnitude < 0.0001f;
+        }
+
+        Debug.LogWarning($"[GeoDragQuiz] Place '{p.displayName}': target2D/target3D puuttuu!");
+        return false;
+    }
+}
+
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+public class WorldDragMarker : MonoBehaviour
+{
+    [SerializeField] private Camera dragCamera;
+    [SerializeField] private bool lockZ = true;
+
+    [Header("Optional: ignore drag when pointer over UI")]
+    [SerializeField] private bool ignoreWhenPointerOverUI = true;
+
+    public bool IsDragging { get; private set; }
+
+    private bool enabledDrag = true;
+    private float startZ;
+    private Plane dragPlane;
+    private Vector3 grabOffset;
+
+    private void Awake()
+    {
+        if (dragCamera == null) dragCamera = Camera.main;
+        startZ = transform.position.z;
+        RebuildPlane();
+    }
+
+    public void SetEnabled(bool enabled)
+    {
+        enabledDrag = enabled;
+        if (!enabledDrag) IsDragging = false;
+    }
+
+    private void Update()
+    {
+        if (!enabledDrag) return;
+
+        if (ignoreWhenPointerOverUI && EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+            return;
+
+        if (dragCamera == null) dragCamera = Camera.main;
+        if (dragCamera == null) return;
+
+        if (Input.GetMouseButtonDown(0))
+            TryStartDrag();
+
+        if (IsDragging && Input.GetMouseButton(0))
+            Drag();
+
+        if (Input.GetMouseButtonUp(0))
+            IsDragging = false;
+    }
+
+    private void TryStartDrag()
+    {
+        Ray ray = dragCamera.ScreenPointToRay(Input.mousePosition);
+
+        // 3D hit
+        bool hitSelf = Physics.Raycast(ray, out var hit3D, 1000f) &&
+                       (hit3D.transform == transform || hit3D.transform.IsChildOf(transform));
+
+        // 2D hit
+        if (!hitSelf)
+        {
+            var hit2D = Physics2D.GetRayIntersection(ray, 1000f);
+            hitSelf = hit2D.collider != null &&
+                      (hit2D.transform == transform || hit2D.transform.IsChildOf(transform));
+        }
+
+        if (!hitSelf) return;
+
+        RebuildPlane();
+
+        if (dragPlane.Raycast(ray, out float enter))
+        {
+            Vector3 hitPoint = ray.GetPoint(enter);
+            grabOffset = transform.position - hitPoint;
+            IsDragging = true;
+        }
+    }
+
+    private void Drag()
+    {
+        Ray ray = dragCamera.ScreenPointToRay(Input.mousePosition);
+
+        if (dragPlane.Raycast(ray, out float enter))
+        {
+            Vector3 hitPoint = ray.GetPoint(enter);
+            Vector3 targetPos = hitPoint + grabOffset;
+
+            if (lockZ) targetPos.z = startZ;
+
+            transform.position = targetPos;
+        }
+    }
+
+    private void RebuildPlane()
+    {
+        if (dragCamera == null) dragCamera = Camera.main;
+
+        Vector3 normal = (dragCamera != null) ? -dragCamera.transform.forward : Vector3.forward;
+        dragPlane = new Plane(normal, transform.position);
+    }
+}
+
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+[RequireComponent(typeof(Camera))]
+public class CameraDragPan : MonoBehaviour
+{
+    [Header("Pan (left mouse drag)")]
+    [SerializeField] private float panMultiplier = 1f;
+    [SerializeField] private float panAxisSensitivity = 0.02f; // nopeus suhteessa Mouse X/Y
+    [SerializeField] private bool lockZWhilePanning = true;
+    [SerializeField] private float panStartThresholdPixels = 6f;
+
+    [Header("Pan plane")]
+    [SerializeField] private Transform planeAnchor;
+    [SerializeField] private float planeZ = 0f;
+
+    [Header("Marker reference (drag)")]
+    [SerializeField] private WorldDragMarker markerDrag;
+
+    [Header("Zoom (mouse wheel)")]
+    [SerializeField] private float zoomSpeed = 5f;
+    [SerializeField] private bool invertZoom = false;
+    [SerializeField] private float minZoom = 2f;   // orthoSize tai FOV min
+    [SerializeField] private float maxZoom = 15f;  // orthoSize tai FOV max
+
+    [Header("Ignore input when pointer is over UI")]
+    [SerializeField] private bool ignorePanWhenOverUI = true;
+    [SerializeField] private bool ignoreZoomWhenOverUI = false;
+
+    [Header("Keep cursor still while panning")]
+    [SerializeField] private bool lockCursorWhilePanning = true;
+    [SerializeField] private bool hideCursorWhilePanning = false;
+
+    private Camera cam;
+
+    private bool pendingPan;
+    private bool panning;
+    private bool cursorLockedByScript;
+
+    private Vector3 camStartPos;
+    private Vector3 startHitPoint;
+    private Vector3 mouseDownScreen;
+
+    private Plane dragPlane;
+    private float panStartCamZ;
+
+    private CursorLockMode prevLockMode;
+    private bool prevCursorVisible;
+
+    private void Awake()
+    {
+        cam = GetComponent<Camera>();
+        RebuildPlane();
+    }
+
+    private void Update()
+    {
+        HandleZoom();
+        HandlePan();
+    }
+
+    private void HandleZoom()
+    {
+        if (ignoreZoomWhenOverUI && EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+            return;
+
+        float scroll = Input.mouseScrollDelta.y;
+        if (Mathf.Abs(scroll) < 0.001f) return;
+
+        if (invertZoom) scroll *= -1f;
+
+        if (cam.orthographic)
+        {
+            float target = cam.orthographicSize - scroll * zoomSpeed * 0.2f;
+            cam.orthographicSize = Mathf.Clamp(target, minZoom, maxZoom);
+        }
+        else
+        {
+            float target = cam.fieldOfView - scroll * zoomSpeed;
+            cam.fieldOfView = Mathf.Clamp(target, minZoom, maxZoom);
+        }
+    }
+
+    private void HandlePan()
+    {
+        // Jos merkkiä raahataan, kamera EI liiku.
+        if (markerDrag != null && markerDrag.IsDragging)
+        {
+            StopPan();
+            return;
+        }
+
+        if (Input.GetMouseButtonDown(0))
+        {
+            if (ignorePanWhenOverUI && EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+                return;
+
+            // Jos klikkaus osui markkeriin, älä panoroida
+            if (PointerHitsMarker())
+                return;
+
+            mouseDownScreen = Input.mousePosition;
+            panStartCamZ = transform.position.z;
+
+            RebuildPlane();
+
+            if (TryGetPlanePoint(mouseDownScreen, out startHitPoint))
+            {
+                pendingPan = true;
+                panning = false;
+                camStartPos = transform.position;
+            }
+        }
+
+        // Aktivoi panning vasta kun hiiri liikkuu kynnyksen yli
+        if (pendingPan && !panning && Input.GetMouseButton(0))
+        {
+            float sqr = (Input.mousePosition - mouseDownScreen).sqrMagnitude;
+            if (sqr > panStartThresholdPixels * panStartThresholdPixels)
+            {
+                panning = true;
+                pendingPan = false;
+
+                if (lockCursorWhilePanning)
+                    BeginCursorLock();
+            }
+        }
+
+        // PAN käytössä
+        if (panning && Input.GetMouseButton(0))
+        {
+            if (cursorLockedByScript)
+            {
+                // Cursor on lukittu -> käytä relative mouse deltaa
+                float mx = Input.GetAxisRaw("Mouse X");
+                float my = Input.GetAxisRaw("Mouse Y");
+
+                float zoomFactor = cam.orthographic ? cam.orthographicSize : (cam.fieldOfView / 60f);
+                float scale = panMultiplier * panAxisSensitivity * zoomFactor;
+
+                Vector3 right = Vector3.ProjectOnPlane(transform.right, dragPlane.normal).normalized;
+                Vector3 up = Vector3.ProjectOnPlane(transform.up, dragPlane.normal).normalized;
+
+                Vector3 deltaWorld = (-right * mx - up * my) * scale;
+
+                Vector3 target = transform.position + deltaWorld;
+                if (lockZWhilePanning) target.z = panStartCamZ;
+
+                transform.position = target;
+            }
+            else
+            {
+                // Jos et halua lukita kursoria, käytä vanhaa “plane hit point” -pania
+                if (TryGetPlanePoint(Input.mousePosition, out Vector3 currentHit))
+                {
+                    Vector3 delta = startHitPoint - currentHit;
+                    Vector3 target = camStartPos + delta * panMultiplier;
+
+                    if (lockZWhilePanning) target.z = panStartCamZ;
+                    transform.position = target;
+                }
+            }
+        }
+
+        if (Input.GetMouseButtonUp(0))
+            StopPan();
+    }
+
+    private void StopPan()
+    {
+        pendingPan = false;
+        panning = false;
+
+        if (cursorLockedByScript)
+            EndCursorLock();
+    }
+
+    private void BeginCursorLock()
+    {
+        if (cursorLockedByScript) return;
+
+        prevLockMode = Cursor.lockState;
+        prevCursorVisible = Cursor.visible;
+
+        Cursor.lockState = CursorLockMode.Locked;
+        Cursor.visible = !hideCursorWhilePanning;
+
+        cursorLockedByScript = true;
+    }
+
+    private void EndCursorLock()
+    {
+        Cursor.lockState = prevLockMode;
+        Cursor.visible = prevCursorVisible;
+
+        cursorLockedByScript = false;
+    }
+
+    private void RebuildPlane()
+    {
+        Vector3 planePoint = planeAnchor != null ? planeAnchor.position : new Vector3(0f, 0f, planeZ);
+        Vector3 normal = -transform.forward;
+        dragPlane = new Plane(normal, planePoint);
+    }
+
+    private bool TryGetPlanePoint(Vector3 screenPos, out Vector3 worldPoint)
+    {
+        Ray ray = cam.ScreenPointToRay(screenPos);
+        if (dragPlane.Raycast(ray, out float enter))
+        {
+            worldPoint = ray.GetPoint(enter);
+            return true;
+        }
+
+        worldPoint = default;
+        return false;
+    }
+
+    private bool PointerHitsMarker()
+    {
+        Ray ray = cam.ScreenPointToRay(Input.mousePosition);
+
+        // 3D
+        if (Physics.Raycast(ray, out RaycastHit hit3D, 1000f))
+        {
+            if (hit3D.collider != null && hit3D.collider.GetComponentInParent<WorldDragMarker>() != null)
+                return true;
+        }
+
+        // 2D
+        RaycastHit2D hit2D = Physics2D.GetRayIntersection(ray, 1000f);
+        if (hit2D.collider != null && hit2D.collider.GetComponentInParent<WorldDragMarker>() != null)
+            return true;
+
+        return false;
+    }
+}
